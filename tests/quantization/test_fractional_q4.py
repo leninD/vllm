@@ -197,7 +197,13 @@ def test_drafter_layers_run_int8_by_checkpoint(quant_config):
     prefix = "model.layers.52"  # a drafter's layer 0, after a 52-layer target
     with _DEVICE:
         qkv = QKVParallelLinear(
-            512, 128, 2, 1, quant_config=config, prefix=f"{prefix}.self_attn.qkv_proj"
+            512,
+            128,
+            2,
+            1,
+            bias=False,
+            quant_config=config,
+            prefix=f"{prefix}.self_attn.qkv_proj",
         )
         projection = ReplicatedLinear(
             512, 8, quant_config=config, prefix=f"{prefix}.conv.kernel_projection"
