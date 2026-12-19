@@ -169,7 +169,7 @@ def quant_config(tmp_path):
     ckpt["layers.0.conv.kernel_projection.weight"] = torch.zeros(
         8, 512, dtype=torch.bfloat16
     )
-    save_file(ckpt, tmp_path / "model.safetensors")
+    save_file(ckpt, tmp_path / "model.safetensors", metadata={"format": "pt"})
     spec = {"activations": {"format": "int8"}}
     (tmp_path / "qat_quantization_spec.json").write_text(json.dumps(spec))
 

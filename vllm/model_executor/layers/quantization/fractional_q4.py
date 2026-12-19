@@ -127,7 +127,7 @@ class FractionalQ4Config(QuantizationConfig):
     ):
         metadata = get_safetensors_params_metadata(model_name, revision=revision)
         for name, info in metadata.items():
-            module, tensor = name.rsplit(".", 1)
+            module, _, tensor = name.rpartition(".")  # also "__metadata__"
             if tensor == "weight_min" or (tensor, info.get("dtype")) == (
                 "weight",
                 "I8",
