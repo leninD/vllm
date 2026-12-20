@@ -208,7 +208,9 @@ def _tile_config(m: int, n: int, int8: bool) -> tuple[int, int, int, int]:
     """BM, BN, num_warps, num_stages."""
     if m <= 32:
         return 16, 64 if n >= 8192 else 32, 4, 3 if int8 else 4
-    return min(triton.next_power_of_2(m) // 2, 128), 64, 4, 3
+    if m <= 64 and n < 8192:
+        return 32, 64, 4, 3
+    return (64, 128, 4, 2) if int8 else (64, 128, 8, 3)
 
 
 def gemm_a16(

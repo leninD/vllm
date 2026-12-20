@@ -3,10 +3,10 @@
 """Tile search for the fractional_q4 GEMMs on Muse Glimmer 1.5 shapes.
 
 For each layer shape and token count M, times the current tile pick and every
-candidate (BM, BN, num_warps, num_stages) under CUDA graphs with a cold L2,
-keeps only candidates whose output is bit-equal to the current pick's, and
-reports the best one, the fraction of memory bandwidth it reaches, and a
-per-decode-step estimate.
+candidate (BM, BN, num_warps, num_stages) through the serving path, act_quant
+included, under CUDA graphs with a cold L2; keeps only candidates whose output
+is bit-equal to the current pick's, and reports the best one, the fraction of
+memory bandwidth it reaches, and a per-decode-step estimate.
 
     python benchmarks/kernels/benchmark_fractional_q4.py --out tiles.json
 """
@@ -38,6 +38,7 @@ SHAPES = [
     ("a16", "d_fc", 6656, 33280, 1, 2048),
 ]
 COLD_BYTES = 160 << 20  # weight copies cycled per timing, 4x the A100's L2
+TILE_CONFIG = ops._tile_config
 
 
 def weights(n: int, k: int):
@@ -53,25 +54,10 @@ def candidates(m: int):
     return itertools.product(bms, (32, 64, 128, 256), (4, 8), (2, 3, 4))
 
 
-def gemm(kernel, x, act, w, out, cfg):
-    qw, ws, wo = w
-    m, k = x.shape
-    n = qw.shape[0]
-    bm, bn, warps, stages = cfg
-    grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
-    meta = dict(BM=bm, BN=bn, GROUP_M=8, num_warps=warps, num_stages=stages)
-    if kernel == "a8":
-        xq, sa, asum = act
-        ops._gemm_a8_kernel[grid](
-            xq, sa, asum, qw, ws, wo, out, m, n, k, xq.stride(0),
-            asum.stride(0), qw.stride(0), ws.stride(0), out.stride(0), **meta,
-        )  # fmt: skip
-    else:
-        ops._gemm_a16_kernel[grid](
-            x, qw, ws, wo, out, m, n, k, x.stride(0), qw.stride(0),
-            ws.stride(0), out.stride(0), **meta,
-        )  # fmt: skip
-    return out
+def gemm(kernel: str, x: torch.Tensor, w, cfg) -> torch.Tensor:
+    """The serving path's GEMM, act_quant included, run with tiles `cfg`."""
+    ops._tile_config = lambda m, n, int8: cfg
+    return (ops.gemm_a8 if kernel == "a8" else ops.gemm_a16)(x, *w)
 
 
 def bench(fn) -> float:
@@ -90,22 +76,17 @@ def copy_bandwidth() -> float:
 def tune(kernel: str, m: int, copies: list) -> dict:
     n, k = copies[0][0].shape[0], 2 * copies[0][0].shape[1]
     x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
-    out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
-    act = ops.act_quant(x) if kernel == "a8" else None
 
     def timed(cfg) -> float:
-        return bench(lambda: [gemm(kernel, x, act, w, out, cfg) for w in copies]) / (
-            len(copies)
-        )
+        return bench(lambda: [gemm(kernel, x, w, cfg) for w in copies]) / len(copies)
 
-    current = ops._tile_config(m, n, kernel == "a8")
-    expected = gemm(kernel, x, act, copies[0], out, current).clone()
+    current = TILE_CONFIG(m, n, kernel == "a8")
+    expected = gemm(kernel, x, copies[0], current)
     current_ms = timed(current)
     best, best_ms, mismatches, failed = current, current_ms, [], 0
     for cfg in candidates(m):
         try:
-            out.fill_(float("nan"))
-            if not torch.equal(gemm(kernel, x, act, copies[0], out, cfg), expected):
+            if not torch.equal(gemm(kernel, x, copies[0], cfg), expected):
                 mismatches.append(cfg)
                 continue
             t = timed(cfg)
@@ -114,10 +95,9 @@ def tune(kernel: str, m: int, copies: list) -> dict:
             continue
         if t < best_ms:
             best, best_ms = cfg, t
-    act_ms = bench(lambda: ops.act_quant(x)) if kernel == "a8" else 0.0
     return dict(
         current=current, current_ms=current_ms, best=best, best_ms=best_ms,
-        act_quant_ms=act_ms, mismatches=mismatches, failed=failed,
+        mismatches=mismatches, failed=failed,
     )  # fmt: skip
 
 
@@ -148,8 +128,7 @@ def main() -> None:
                 f"cur {row['current']} {row['current_ms'] * 1e3:7.1f}us | best "
                 f"{row['best']} {row['best_ms'] * 1e3:7.1f}us "
                 f"{row['current_ms'] / row['best_ms']:4.2f}x | "
-                f"{row['bw_fraction']:4.0%} bw | "
-                f"act {row['act_quant_ms'] * 1e3:4.1f}us | failed {row['failed']}"
+                f"{row['bw_fraction']:4.0%} bw | failed {row['failed']}"
                 + (f" | MISMATCH {row['mismatches']}" if row["mismatches"] else ""),
                 flush=True,
             )
@@ -161,8 +140,8 @@ def main() -> None:
     print(f"\nwrote {args.out}\nGEMM time per decode step (target + drafter):")
     for m in (16, 64, 256):
         rows = [r for r in results if r["m"] == m]
-        cur = sum(r["count"] * (r["current_ms"] + r["act_quant_ms"]) for r in rows)
-        new = sum(r["count"] * (r["best_ms"] + r["act_quant_ms"]) for r in rows)
+        cur = sum(r["count"] * r["current_ms"] for r in rows)
+        new = sum(r["count"] * r["best_ms"] for r in rows)
         print(f"  M={m:<3d}: current tiles {cur:6.2f} ms, best tiles {new:6.2f} ms")
 
 
