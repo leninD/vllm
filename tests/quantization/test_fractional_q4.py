@@ -146,9 +146,10 @@ def test_act_quant_is_metas_int8_recipe():
 def test_gemm_a8_is_metas_int8_recipe(m: int):
     t = {n: v.to(_DEVICE) for n, v in _fractional(384, 768, seed=m).items()}
     x = torch.randn(m, 768, device=_DEVICE, dtype=torch.bfloat16)
-    # fp32 group sums vs the fp64 reference: at most one BF16 ulp (2^-7) apart
+    # fp32 group sums vs the fp64 reference: one BF16 ulp (2^-7) apart, or fp32
+    # rounding where the terms cancel to near zero
     torch.testing.assert_close(
-        ops.gemm_a8(x, *ops.repack(**t)), _a8_reference(x, t), rtol=2**-7, atol=0
+        ops.gemm_a8(x, *ops.repack(**t)), _a8_reference(x, t), rtol=2**-7, atol=2**-20
     )
 
 
@@ -225,7 +226,7 @@ def test_drafter_layers_run_int8_by_checkpoint(quant_config):
         ],
         dim=1,
     )
-    torch.testing.assert_close(qkv(x)[0], expected, rtol=2**-7, atol=0)
+    torch.testing.assert_close(qkv(x)[0], expected, rtol=2**-7, atol=2**-20)
 
 
 def test_qkv_gate_layer_matches_separate_projections(quant_config):
