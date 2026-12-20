@@ -44,7 +44,7 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PackedvLLMParameter,
 )
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.transformers_utils.config import get_safetensors_params_metadata
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -198,6 +198,8 @@ def _create_vocab_weights(
 
 @register_weight_loader_v2_supported_method
 class FractionalQ4LinearMethod(LinearMethodBase):
+    supports_pre_processed_weights = True
+
     def __init__(self, quant_config: FractionalQ4Config) -> None:
         self.quant_config = quant_config
 
@@ -241,13 +243,13 @@ class FractionalQ4LinearMethod(LinearMethodBase):
             )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        tensors = ops.repack(
-            layer.weight_packed.data, layer.weight_scale.data, layer.weight_offset.data
-        )
-        for name in ("weight_packed", "weight_scale", "weight_offset"):
+        names = ("weight_packed", "weight_scale", "weight_offset")
+        if not is_weights_pre_processed():
+            tensors = ops.repack(*(getattr(layer, name).data for name in names))
+            for name, tensor in zip(("qw", "ws", "wo"), tensors):
+                layer.register_parameter(name, Parameter(tensor, requires_grad=False))
+        for name in names:
             delattr(layer, name)
-        for name, tensor in zip(("qw", "ws", "wo"), tensors):
-            layer.register_parameter(name, Parameter(tensor, requires_grad=False))
 
     def apply(
         self,
@@ -276,6 +278,8 @@ class FractionalQ4LinearMethod(LinearMethodBase):
 
 class FractionalQ4EmbeddingMethod(QuantizeMethodBase):
     """Gathers the checkpoint's rows and dequantizes them exactly."""
+
+    supports_pre_processed_weights = True
 
     def create_weights(
         self,
@@ -313,6 +317,8 @@ class FractionalQ4VisionLinearMethod(LinearMethodBase):
     BF16 at load. A merged layer may mix the two by shard (q, k int4 and v
     int8), so every tensor starts at zero and each shard loads only its own:
     W = q * scale + min + w * scale."""
+
+    supports_pre_processed_weights = True
 
     def __init__(self) -> None:
         self.unquantized = UnquantizedLinearMethod()
@@ -361,16 +367,20 @@ class FractionalQ4VisionLinearMethod(LinearMethodBase):
             )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        packed = layer.weight_packed.data
-        q = torch.stack([packed & 0xF, packed >> 4], dim=-1).flatten(-2).float()
-        scale = layer.weight_scale.data.float().repeat_interleave(VISION_GROUP_SIZE, 1)
-        w_min = layer.weight_min.data.float().repeat_interleave(VISION_GROUP_SIZE, 1)
-        w = (q * scale + w_min) + layer.weight.data.float() * scale
-        for name in ("weight_packed", "weight", "weight_scale", "weight_min"):
+        if not is_weights_pre_processed():
+            packed = layer.weight_packed.data
+            q = torch.stack([packed & 0xF, packed >> 4], dim=-1).flatten(-2).float()
+            scale = layer.weight_scale.data.float()
+            scale = scale.repeat_interleave(VISION_GROUP_SIZE, 1)
+            w_min = layer.weight_min.data.float()
+            w_min = w_min.repeat_interleave(VISION_GROUP_SIZE, 1)
+            w = (q * scale + w_min) + layer.weight.data.float() * scale
+            delattr(layer, "weight")
+            layer.register_parameter(
+                "weight", Parameter(w.to(torch.bfloat16), requires_grad=False)
+            )
+        for name in ("weight_packed", "weight_scale", "weight_min"):
             delattr(layer, name)
-        layer.register_parameter(
-            "weight", Parameter(w.to(torch.bfloat16), requires_grad=False)
-        )
         self.unquantized.process_weights_after_loading(layer)
 
     def apply(

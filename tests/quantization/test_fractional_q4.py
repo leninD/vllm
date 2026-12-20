@@ -9,7 +9,8 @@ the formulas in the checkpoint's `packed_quant_config.json`.
   are renumbered after the target's and its config does not learn the fused
   layers' shards.
 - A merged vision layer mixes int4 affine (q, k) and int8 (v) shards and
-  dequantizes to Meta's BF16 weights bit for bit; so do embedding rows."""
+  dequantizes to Meta's BF16 weights bit for bit; so do embedding rows.
+- Layers rebuild from their processed tensors, as `vllm preload` serves them."""
 
 import json
 
@@ -31,6 +32,8 @@ from vllm.model_executor.layers.quantization.fractional_q4 import (
 )
 from vllm.model_executor.layers.quantization.utils import fractional_q4_kernels as ops
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.model_loader.utils import _register_processed_tensors
+from vllm.model_executor.utils import weights_already_processed
 
 pytestmark = [
     pytest.mark.skipif(
@@ -252,3 +255,43 @@ def test_embedding_rows_dequantize_exactly(quant_config):
     ids = torch.tensor([3, 0, 63, 3], device=_DEVICE)
     weight = _fractional_weight(_module(ckpt, "embed_tokens")).to(torch.bfloat16)
     assert torch.equal(embed(ids), weight[ids])
+
+
+@pytest.mark.parametrize(
+    "stem, hidden, head, kv_heads",
+    [("layers.0.self_attn", 512, 128, 1), ("vision.0.attn", 64, 32, 2)],
+)
+def test_layer_rebuilds_from_processed_weights(
+    quant_config, stem, hidden, head, kv_heads
+):
+    """As the weight cache loader rebuilds a layer on meta from the tensors the
+    `vllm preload` daemon processed: it keeps no checkpoint tensor and computes
+    exactly what the layer that loaded the checkpoint does."""
+    config, ckpt = quant_config
+    config.packed_modules_mapping = {"qkv_proj": list(_QKV_ROWS)}
+
+    def build() -> QKVParallelLinear:
+        return QKVParallelLinear(
+            hidden,
+            head,
+            2,
+            kv_heads,
+            bias=False,
+            quant_config=config,
+            prefix=f"{stem}.qkv_proj",
+        )
+
+    with _DEVICE:
+        loaded = build()
+    _load(loaded, ckpt, stem)
+    with torch.device("meta"):
+        rebuilt = build()
+    tensors = dict(loaded.named_parameters())
+    manifest = {"tensors": {name: {"is_param": True} for name in tensors}}
+    _register_processed_tensors(rebuilt, tensors, manifest, aliases={})
+    with weights_already_processed():
+        rebuilt.quant_method.process_weights_after_loading(rebuilt)
+
+    assert rebuilt.state_dict().keys() == loaded.state_dict().keys()
+    x = torch.randn(5, hidden, device=_DEVICE, dtype=torch.bfloat16)
+    assert torch.equal(rebuilt(x)[0], loaded(x)[0])
