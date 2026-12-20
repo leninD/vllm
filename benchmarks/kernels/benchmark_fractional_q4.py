@@ -23,14 +23,16 @@ from vllm.triton_utils import triton
 
 MS = [16, 64, 256, 2048]
 # (kernel, layer, N, K, GEMMs per decode step, largest M): the target model
-# runs W4A8, its DFlash-2 drafter W4A16
+# runs W4A8, its DFlash-2 drafter W4A16; qkv_gate is a candidate fusion, not
+# counted in the per-step total
 SHAPES = [
     ("a8", "qkv", 4608, 6656, 52, 2048),
     ("a8", "out_gate", 4096, 6656, 52, 2048),
+    ("a8", "qkv_gate", 8704, 6656, 0, 2048),  # qkv and out_gate fused
     ("a8", "o_proj", 6656, 4096, 52, 2048),
     ("a8", "gate_up", 39936, 6656, 52, 2048),
     ("a8", "down", 6656, 19968, 52, 2048),
-    ("a8", "lm_head", 202048, 6656, 1, 256),
+    ("a8", "lm_head", 202048, 6656, 2, 256),
     ("a16", "d_qkv", 6144, 6656, 5, 2048),
     ("a16", "d_o_proj", 6656, 4096, 5, 2048),
     ("a16", "d_gate_up", 39936, 6656, 5, 2048),
@@ -50,13 +52,15 @@ def weights(n: int, k: int):
 
 
 def candidates(m: int):
-    bms = [64, 128] if m >= 1024 else [b for b in (16, 32, 64, 128) if b <= max(m, 16)]
-    return itertools.product(bms, (32, 64, 128, 256), (4, 8), (2, 3, 4))
+    if m >= 1024:
+        return itertools.product((64, 128), (32, 64, 128, 256), (4, 8), (2, 3, 4))
+    bms = [b for b in (16, 32, 64, 128) if b <= max(m, 16)]
+    return itertools.product(bms, (16, 32, 64, 128, 256), (2, 4, 8), (2, 3, 4, 5, 6))
 
 
 def gemm(kernel: str, x: torch.Tensor, w, cfg) -> torch.Tensor:
     """The serving path's GEMM, act_quant included, run with tiles `cfg`."""
-    ops._tile_config = lambda m, n, int8: cfg
+    ops._tile_config = lambda m, n, k, int8: cfg
     return (ops.gemm_a8 if kernel == "a8" else ops.gemm_a16)(x, *w)
 
 
@@ -80,7 +84,7 @@ def tune(kernel: str, m: int, copies: list) -> dict:
     def timed(cfg) -> float:
         return bench(lambda: [gemm(kernel, x, w, cfg) for w in copies]) / len(copies)
 
-    current = TILE_CONFIG(m, n, kernel == "a8")
+    current = TILE_CONFIG(m, n, k, kernel == "a8")
     expected = gemm(kernel, x, copies[0], current)
     current_ms = timed(current)
     best, best_ms, mismatches, failed = current, current_ms, [], 0
@@ -144,6 +148,11 @@ def main() -> None:
         cur = sum(r["count"] * r["current_ms"] for r in rows)
         new = sum(r["count"] * r["best_ms"] for r in rows)
         print(f"  M={m:<3d}: current tiles {cur:6.2f} ms, best tiles {new:6.2f} ms")
+    print("decode tiles for _DECODE_TILES:")
+    for r in results:
+        if r["m"] == 16 and r["best"] != r["current"]:
+            key = (r["kernel"] == "a8", r["n"], r["k"])
+            print(f"    {key}: {tuple(r['best'])},")
 
 
 if __name__ == "__main__":

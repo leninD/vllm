@@ -287,8 +287,15 @@ def repack(
     return qw, weight_scale.t().contiguous(), weight_offset.t().contiguous()
 
 
-def _tile_config(m: int, n: int, int8: bool) -> tuple[int, int, int, int]:
+# Decode tiles (M <= 32) measured per Muse Glimmer 1.5 shape on a GA100,
+# keyed by (int8, N, K): benchmarks/kernels/benchmark_fractional_q4.py.
+_DECODE_TILES: dict[tuple[bool, int, int], tuple[int, int, int, int]] = {}
+
+
+def _tile_config(m: int, n: int, k: int, int8: bool) -> tuple[int, int, int, int]:
     """BM, BN, num_warps, num_stages."""
+    if m <= 32 and (int8, n, k) in _DECODE_TILES:
+        return _DECODE_TILES[int8, n, k]
     if m <= 32:
         return (16, 128, 4, 3) if n >= 8192 else (16, 32, 4, 3 if int8 else 4)
     if m <= 64 and n < 8192:
@@ -305,7 +312,7 @@ def gemm_a16(
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     if m == 0:
         return out
-    bm, bn, warps, stages = _tile_config(m, n, int8=False)
+    bm, bn, warps, stages = _tile_config(m, n, k, int8=False)
     _gemm_a16_kernel[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](
         x,
         qw,
@@ -371,7 +378,7 @@ def gemm_a8(
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     if m == 0:
         return out
-    bm, bn, warps, stages = _tile_config(m, n, int8=True)
+    bm, bn, warps, stages = _tile_config(m, n, k, int8=True)
     _gemm_a8_kernel[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](
         xq,
         sa,
