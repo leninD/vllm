@@ -288,6 +288,8 @@ def gemm_a8(
     if m == 0:
         return out
     bm, bn, warps, stages = _tile_config(m, n, int8=True)
+    # FFMA-free epilogue: the same bits on every Triton version, and fast on
+    # GA100 variants that throttle FFMA (CMP 170HX).
     _gemm_a8_kernel[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](
         xq,
         sa,
@@ -309,5 +311,6 @@ def gemm_a8(
         GROUP_M=8,
         num_warps=warps,
         num_stages=stages,
+        enable_fp_fusion=False,
     )
     return out
