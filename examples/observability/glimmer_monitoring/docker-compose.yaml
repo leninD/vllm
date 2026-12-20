@@ -37,14 +37,15 @@ services:
 
   # Reads nvidia-smi, so it needs no NVIDIA container toolkit.
   gpu-exporter:
-    image: utkuozdemir/nvidia_gpu_exporter:latest
+    image: python:3.13-slim
     network_mode: host
     restart: unless-stopped
-    command: [--web.listen-address=127.0.0.1:9835]
+    command: [python, /gpu_exporter.py]
     devices:
       - /dev/nvidiactl:/dev/nvidiactl
       - /dev/nvidia0:/dev/nvidia0
     volumes:
+      - ./gpu_exporter.py:/gpu_exporter.py:ro
       - /usr/bin/nvidia-smi:/usr/bin/nvidia-smi:ro
       - ${NVML_LIB:-/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1}:/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1:ro
 

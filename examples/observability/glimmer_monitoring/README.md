@@ -1,6 +1,6 @@
 # Monitoring for a single-host vLLM server
 
-Prometheus, Grafana, node-exporter and an nvidia-smi exporter, all on the host
+Prometheus, Grafana, node-exporter and a small nvidia-smi exporter (`gpu_exporter.py`), all on the host
 network. Prometheus scrapes vLLM at `127.0.0.1:8000`; Grafana opens on the
 provisioned "vLLM · Muse Glimmer" dashboard.
 
