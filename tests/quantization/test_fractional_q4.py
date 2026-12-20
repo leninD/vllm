@@ -20,6 +20,7 @@ from safetensors.torch import save_file
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
     UnquantizedLinearMethod,
@@ -225,6 +226,44 @@ def test_drafter_layers_run_int8_by_checkpoint(quant_config):
         dim=1,
     )
     torch.testing.assert_close(qkv(x)[0], expected, rtol=2**-7, atol=0)
+
+
+def test_qkv_gate_layer_matches_separate_projections(quant_config):
+    """Muse Glimmer's q, k, v and output gate in one GEMM: each output column
+    is computed exactly as by its own projection."""
+    from vllm.model_executor.models.muse_glimmer import MuseGlimmerQKVGateLinear
+
+    config, ckpt = quant_config
+    gate = {k: v.to(_DEVICE) for k, v in _fractional(256, 512, seed=7).items()}
+    with _DEVICE:
+        fused = MuseGlimmerQKVGateLinear(
+            512, 128, 2, 1, quant_config=config, prefix="layers.0.self_attn.qkv_proj"
+        )
+        qkv = QKVParallelLinear(
+            512, 128, 2, 1, bias=False, quant_config=config, prefix="qkv_proj"
+        )
+        output_gate = ColumnParallelLinear(
+            512, 256, bias=False, quant_config=config, prefix="output_gate_proj"
+        )
+    for shard in "qkv":
+        for name, tensor in _module(ckpt, f"layers.0.self_attn.{shard}_proj").items():
+            param = getattr(fused, name)
+            param.weight_loader(param, tensor, shard)
+    for name, tensor in gate.items():
+        param = getattr(fused, name)
+        param.weight_loader(param, tensor, "gate")
+    assert not fused.pop_missing_shards()
+    fused.quant_method.process_weights_after_loading(fused)
+    _load(qkv, ckpt, "layers.0.self_attn")
+    for name, tensor in gate.items():
+        param = getattr(output_gate, name)
+        param.weight_loader(param, tensor)
+    output_gate.quant_method.process_weights_after_loading(output_gate)
+
+    for m in (1, 16, 100):
+        x = torch.randn(m, 512, device=_DEVICE, dtype=torch.bfloat16)
+        expected = torch.cat([qkv(x)[0], output_gate(x)[0]], dim=1)
+        assert torch.equal(fused(x)[0], expected)
 
 
 def test_merged_vision_layer_dequantizes_each_shard_exactly(quant_config):

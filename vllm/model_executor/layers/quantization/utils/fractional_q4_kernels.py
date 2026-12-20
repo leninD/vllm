@@ -289,7 +289,10 @@ def repack(
 
 # Decode tiles (M <= 32) measured per Muse Glimmer 1.5 shape on a GA100,
 # keyed by (int8, N, K): benchmarks/kernels/benchmark_fractional_q4.py.
-_DECODE_TILES: dict[tuple[bool, int, int], tuple[int, int, int, int]] = {}
+_DECODE_TILES: dict[tuple[bool, int, int], tuple[int, int, int, int]] = {
+    (True, 8704, 6656): (16, 128, 8, 3),  # qkv + output gate
+    (True, 202048, 6656): (16, 128, 4, 2),  # lm_head
+}
 
 
 def _tile_config(m: int, n: int, k: int, int8: bool) -> tuple[int, int, int, int]:

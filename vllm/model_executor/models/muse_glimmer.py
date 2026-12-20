@@ -69,6 +69,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    StackedColumnParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -1416,6 +1417,77 @@ class MuseGlimmerMLP(nn.Module):
         return x
 
 
+def _fuses_attn_gate(quant_config: QuantizationConfig | None) -> bool:
+    """Whether attention projects q, k, v and the output gate in one GEMM. Only
+    for fractional_q4, whose small decode GEMMs gain the most from it."""
+    return quant_config is not None and quant_config.get_name() == "fractional_q4"
+
+
+class MuseGlimmerQKVGateLinear(QKVParallelLinear):
+    """QKV projection fused with the attention output gate, which reads the same
+    input: per rank, one GEMM emits `[q | k | v | gate]`, the gate sharded like q.
+    """
+
+    shard_ids = ("q", "k", "v", "gate")
+
+    def __init__(
+        self,
+        hidden_size: int,
+        head_size: int,
+        total_num_heads: int,
+        total_num_kv_heads: int,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        # QKVParallelLinear.__init__ sizes the weight for three groups, so set
+        # its attributes here and build the four-group weight directly.
+        self.hidden_size = hidden_size
+        self.head_size = self.v_head_size = head_size
+        self.total_num_heads = total_num_heads
+        self.total_num_kv_heads = total_num_kv_heads
+        tp_size = get_tensor_model_parallel_world_size()
+        self.num_heads = divide(total_num_heads, tp_size)
+        if tp_size >= total_num_kv_heads:
+            self.num_kv_heads = 1
+            self.num_kv_head_replicas = divide(tp_size, total_num_kv_heads)
+        else:
+            self.num_kv_heads = divide(total_num_kv_heads, tp_size)
+            self.num_kv_head_replicas = 1
+        q = self.num_heads * head_size * tp_size
+        kv = self.num_kv_heads * head_size * tp_size
+        self.output_sizes = [q, kv, kv, q]
+        StackedColumnParallelLinear.__init__(
+            self,
+            input_size=hidden_size,
+            output_size=sum(self.output_sizes),
+            bias=False,
+            gather_output=False,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    def _get_shard_offset_mapping(self, loaded_shard_id: str):
+        gate = loaded_shard_id == "gate"
+        return super()._get_shard_offset_mapping("total" if gate else loaded_shard_id)
+
+    def _get_shard_size_mapping(self, loaded_shard_id: str):
+        gate = loaded_shard_id == "gate"
+        return super()._get_shard_size_mapping("q" if gate else loaded_shard_id)
+
+    def weight_loader_v2(self, param, loaded_weight, loaded_shard_id=None):
+        if loaded_shard_id != "gate":
+            return super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
+        self.validate_shard_id(loaded_shard_id, param)
+        # num_heads=1: each rank takes its own slice, as for q.
+        param.load_qkv_weight(
+            loaded_weight=loaded_weight,
+            num_heads=1,
+            shard_id=loaded_shard_id,
+            shard_offset=self._get_shard_offset_mapping(loaded_shard_id),
+            shard_size=self._get_shard_size_mapping(loaded_shard_id),
+        )
+
+
 class MuseGlimmerAttention(nn.Module):
     def __init__(
         self,
@@ -1454,30 +1526,40 @@ class MuseGlimmerAttention(nn.Module):
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
         self.scale_query_by = config.qk_scale_factor
 
-        self.qkv_proj = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
+        if _fuses_attn_gate(quant_config):
+            self.qkv_proj = MuseGlimmerQKVGateLinear(
+                self.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.output_gate_proj = None
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                self.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.output_gate_proj = ColumnParallelLinear(
+                self.hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=False,
+                gather_output=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.output_gate_proj",
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
-        )
-
-        self.output_gate_proj = ColumnParallelLinear(
-            self.hidden_size,
-            self.total_num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.output_gate_proj",
         )
 
         self.rotary_emb = (
@@ -1521,7 +1603,11 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        sizes = [self.q_size, self.kv_size, self.kv_size]
+        if self.output_gate_proj is None:
+            q, k, v, gate = qkv.split([*sizes, self.q_size], dim=-1)
+        else:
+            q, k, v = qkv.split(sizes, dim=-1)
 
         # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
         q = q.reshape(-1, self.head_dim)
@@ -1537,7 +1623,8 @@ class MuseGlimmerAttention(nn.Module):
         attn_output = self.attn(q, k, v)
 
         # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
+        if self.output_gate_proj is not None:
+            gate, _ = self.output_gate_proj(hidden_states)
         attn_output = torch.sigmoid(gate) * attn_output
 
         output, _ = self.o_proj(attn_output)
@@ -1938,7 +2025,11 @@ class MuseGlimmerForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        mapper = self.hf_to_vllm_mapper
+        if _fuses_attn_gate(self.quant_config):
+            gate = {".self_attn.output_gate_proj": (".self_attn.qkv_proj", "gate")}
+            mapper = mapper | WeightsMapper(orig_to_new_stacked=gate)
+        return loader.load_weights(weights, mapper=mapper)
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefix in multimodal models"""
