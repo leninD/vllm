@@ -90,11 +90,13 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.platforms import current_platform
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interfaces import (
     EagleModelMixin,
@@ -1493,6 +1495,13 @@ class MuseGlimmerAttention(nn.Module):
 
         is_sliding = config.layer_types[self.layer_idx] == "sliding_attention"
         sliding_window = config.sliding_window if is_sliding else None
+        # A short window needs no host-side planning: FlashAttention's GPU-only
+        # metadata is cheaper per step than a FlashInfer plan.
+        attn_backend = (
+            AttentionBackendEnum.FLASH_ATTN.get_class()
+            if is_sliding and current_platform.is_cuda()
+            else None
+        )
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -1503,6 +1512,7 @@ class MuseGlimmerAttention(nn.Module):
             logits_soft_cap=None,  # MuseGlimmer sets attn_logit_softcapping = None
             per_layer_sliding_window=sliding_window,
             prefix=f"{prefix}.attn",
+            attn_backend=attn_backend,
         )
 
     def forward(

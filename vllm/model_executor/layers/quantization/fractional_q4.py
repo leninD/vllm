@@ -302,12 +302,9 @@ class FractionalQ4EmbeddingMethod(QuantizeMethodBase):
         raise NotImplementedError
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
-        packed = layer.weight_packed[input_]
-        q = torch.stack([packed & 0xF, packed >> 4], dim=-1)
-        q = q.reshape(*input_.shape, -1, GROUP_SIZE).float()
-        offset = layer.weight_offset[input_].float().unsqueeze(-1)
-        scale = layer.weight_scale[input_].float().unsqueeze(-1)
-        return ((q + offset) * scale).flatten(-2).to(torch.bfloat16)
+        return ops.embedding(
+            input_, layer.weight_packed, layer.weight_scale, layer.weight_offset
+        )
 
 
 @register_weight_loader_v2_supported_method

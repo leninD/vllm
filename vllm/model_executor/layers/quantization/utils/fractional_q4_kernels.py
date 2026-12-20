@@ -226,6 +226,56 @@ def _act_quant_kernel(
     tl.store(asum_ptr + m * stride_asum_m + g, asum, mask=g < K // _GROUP)
 
 
+@triton.jit
+def _embedding_kernel(
+    ids_ptr,
+    q_ptr,
+    s_ptr,
+    o_ptr,
+    out_ptr,
+    K,
+    stride_q,
+    stride_g,
+    stride_out,
+    BLOCK: tl.constexpr,
+):
+    m = tl.program_id(0)
+    row = tl.load(ids_ptr + m).to(tl.int64)
+    j = tl.arange(0, BLOCK)
+    p = tl.load(q_ptr + row * stride_q + j, mask=j < K // 2, other=0)
+    q = tl.reshape(tl.join(p & 0xF, p >> 4), (2 * BLOCK,)).to(tl.float32)
+    k = tl.arange(0, 2 * BLOCK)
+    mask = k < K
+    g = row * stride_g + k // _GROUP
+    o = tl.load(o_ptr + g, mask=mask, other=0.0).to(tl.float32)
+    s = tl.load(s_ptr + g, mask=mask, other=0.0).to(tl.float32)
+    w = ((q + o) * s).to(tl.bfloat16, fp_downcast_rounding="rtne")
+    tl.store(out_ptr + m * stride_out + k, w, mask=mask)
+
+
+def embedding(
+    ids: torch.Tensor, qw: torch.Tensor, ws: torch.Tensor, wo: torch.Tensor
+) -> torch.Tensor:
+    """BF16 rows of a checkpoint-layout table, in one launch."""
+    k = qw.shape[1] * 2
+    flat = ids.reshape(-1)
+    out = torch.empty((flat.numel(), k), dtype=torch.bfloat16, device=qw.device)
+    if flat.numel():
+        _embedding_kernel[(flat.numel(),)](
+            flat,
+            qw,
+            ws,
+            wo,
+            out,
+            k,
+            qw.stride(0),
+            ws.stride(0),
+            out.stride(0),
+            BLOCK=triton.next_power_of_2(k // 2),
+        )
+    return out.reshape(*ids.shape, k)
+
+
 def repack(
     weight_packed: torch.Tensor, weight_scale: torch.Tensor, weight_offset: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
