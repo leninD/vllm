@@ -8,7 +8,7 @@ included, under CUDA graphs with a cold L2; keeps only candidates whose output
 is bit-equal to the current pick's, and reports the best one, the fraction of
 memory bandwidth it reaches, and a per-decode-step estimate.
 
-    python benchmarks/kernels/benchmark_fractional_q4.py --out tiles.json
+    python benchmarks/kernels/benchmark_fractional_q4.py --out tiles.json [--m 16 64]
 """
 
 import argparse
@@ -104,6 +104,7 @@ def tune(kernel: str, m: int, copies: list) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default="fractional_q4_tiles.json")
+    parser.add_argument("--m", type=int, nargs="+", default=MS)
     args = parser.parse_args()
     torch.manual_seed(0)
     free, total = torch.accelerator.get_memory_info()
@@ -118,7 +119,7 @@ def main() -> None:
     for kernel, name, n, k, count, max_m in SHAPES:
         weight_bytes = n * k // 2 + 2 * 2 * n * (k // 256)
         copies = [weights(n, k) for _ in range(max(1, COLD_BYTES // weight_bytes))]
-        for m in (m for m in MS if m <= max_m):
+        for m in (m for m in args.m if m <= max_m):
             row = dict(kernel=kernel, layer=name, n=n, k=k, m=m, count=count)
             row |= tune(kernel, m, copies)
             row["bw_fraction"] = weight_bytes / bw / row["best_ms"]
@@ -138,7 +139,7 @@ def main() -> None:
     with open(args.out, "w") as f:
         json.dump(results, f, indent=1)
     print(f"\nwrote {args.out}\nGEMM time per decode step (target + drafter):")
-    for m in (16, 64, 256):
+    for m in (m for m in args.m if m < 2048):
         rows = [r for r in results if r["m"] == m]
         cur = sum(r["count"] * r["current_ms"] for r in rows)
         new = sum(r["count"] * r["best_ms"] for r in rows)

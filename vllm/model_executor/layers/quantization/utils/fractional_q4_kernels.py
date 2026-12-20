@@ -18,14 +18,53 @@ from vllm.triton_utils import tl, triton
 
 GROUP_SIZE = 256
 _GROUP: tl.constexpr = tl.constexpr(GROUP_SIZE)
+# Nibble i of a 4-byte word as the fp32 2^23 + q: lop3 0xEA is (a & b) | c. Low
+# nibbles go to outputs 0-3, high nibbles to outputs 4-7.
+_NIBBLES_F32_ASM: tl.constexpr = tl.constexpr(
+    "{.reg .b32 t;"
+    + "".join(
+        f" shr.b32 t, $8, {4 * i}; lop3.b32 ${i // 2 + 4 * (i % 2)}, t, 0xF,"
+        " 0x4B000000, 0xEA;"
+        for i in range(8)
+    )
+    + "}"
+)
 
 
 @triton.jit
-def _dequant_bf16(nib, offset, scale):
+def _dequant_bf16(q, offset, scale):
     # Meta's op order in fp32, then one RTNE rounding: bit-equal to the
     # checkpoint's reference BF16 weight.
-    w = (nib.to(tl.float32) + offset[:, None]) * scale[:, None]
+    w = (q + offset[:, None]) * scale[:, None]
     return w.to(tl.bfloat16, fp_downcast_rounding="rtne")
+
+
+@triton.jit
+def _nibbles(p):
+    # Low and high nibbles of uint8 codes, four bytes per 32-bit op.
+    return tl.inline_asm_elementwise(
+        "{.reg .b32 t; and.b32 $0, $2, 0x0F0F0F0F; shr.b32 t, $2, 4;"
+        " and.b32 $1, t, 0x0F0F0F0F;}",
+        "=r,=r,r",
+        [p],
+        dtype=(tl.int8, tl.int8),
+        is_pure=True,
+        pack=4,
+    )
+
+
+@triton.jit
+def _nibbles_f32(p):
+    # Exact fp32 of the low and high nibbles, without int-to-float conversions.
+    lo, hi = tl.inline_asm_elementwise(
+        _NIBBLES_F32_ASM,
+        "=r,=r,=r,=r,=r,=r,=r,=r,r",
+        [p],
+        dtype=(tl.float32, tl.float32),
+        is_pure=True,
+        pack=4,
+    )
+    return lo - 8388608.0, hi - 8388608.0
 
 
 @triton.jit
@@ -77,11 +116,11 @@ def _gemm_a16_kernel(
         o = tl.load(wo_ptr + g * stride_sg + offs_n, mask=mask_n, other=0.0)
         s = s.to(tl.float32)
         o = o.to(tl.float32)
-        p = tl.load(q_ptrs, mask=mask_n[:, None], other=0)
+        lo, hi = _nibbles_f32(tl.load(q_ptrs, mask=mask_n[:, None], other=0))
         a_lo = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
         a_hi = tl.load(a_ptrs + 64, mask=mask_m[:, None], other=0.0)
-        acc = tl.dot(a_lo, tl.trans(_dequant_bf16(p & 0xF, o, s)), acc)
-        acc = tl.dot(a_hi, tl.trans(_dequant_bf16(p >> 4, o, s)), acc)
+        acc = tl.dot(a_lo, tl.trans(_dequant_bf16(lo, o, s)), acc)
+        acc = tl.dot(a_hi, tl.trans(_dequant_bf16(hi, o, s)), acc)
         a_ptrs += 128
         q_ptrs += 64
     tl.store(
@@ -125,16 +164,16 @@ def _gemm_a8_kernel(
     for g in range(0, K // _GROUP):
         s = tl.load(ws_ptr + g * stride_sg + offs_n, mask=mask_n, other=0.0)
         o = tl.load(wo_ptr + g * stride_sg + offs_n, mask=mask_n, other=0.0)
-        p0 = tl.load(q_ptrs, mask=mask_n[:, None], other=0)
+        lo, hi = _nibbles(tl.load(q_ptrs, mask=mask_n[:, None], other=0))
         a0 = tl.load(a_ptrs, mask=mask_m[:, None], other=0)
-        d = tl.dot(a0, tl.trans((p0 & 0xF).to(tl.int8)), out_dtype=tl.int32)
+        d = tl.dot(a0, tl.trans(lo), out_dtype=tl.int32)
         a1 = tl.load(a_ptrs + 64, mask=mask_m[:, None], other=0)
-        d = tl.dot(a1, tl.trans((p0 >> 4).to(tl.int8)), d, out_dtype=tl.int32)
-        p1 = tl.load(q_ptrs + 64, mask=mask_n[:, None], other=0)
+        d = tl.dot(a1, tl.trans(hi), d, out_dtype=tl.int32)
+        lo, hi = _nibbles(tl.load(q_ptrs + 64, mask=mask_n[:, None], other=0))
         a2 = tl.load(a_ptrs + 128, mask=mask_m[:, None], other=0)
-        d = tl.dot(a2, tl.trans((p1 & 0xF).to(tl.int8)), d, out_dtype=tl.int32)
+        d = tl.dot(a2, tl.trans(lo), d, out_dtype=tl.int32)
         a3 = tl.load(a_ptrs + 192, mask=mask_m[:, None], other=0)
-        d = tl.dot(a3, tl.trans((p1 >> 4).to(tl.int8)), d, out_dtype=tl.int32)
+        d = tl.dot(a3, tl.trans(hi), d, out_dtype=tl.int32)
         asum = _i32_to_f32_exact(tl.load(asum_ptrs + g, mask=mask_m, other=0))
         acc += (_i32_to_f32_exact(d) + asum[:, None] * o.to(tl.float32)[None, :]) * (
             s.to(tl.float32)[None, :]
