@@ -204,32 +204,26 @@ def _act_quant_kernel(
 ):
     # Meta's per-token INT8 recipe: scale = fp16(max(amax / 127, 2^-24)),
     # q = rtne(x / scale) clamped to [-127, 127]; also the per-group sums of q.
+    # One pass over the row, which fits in BLOCK.
     m = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
+    mask = offs < K
+    x = tl.load(x_ptr + m * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
     if HAS_AMAX:
         amax = tl.load(amax_ptr + m).to(tl.float32)
     else:
-        amax = tl.full([], 0.0, tl.float32)
-        for k0 in range(0, K, BLOCK):
-            x = tl.load(
-                x_ptr + m * stride_xm + k0 + offs, mask=k0 + offs < K, other=0.0
-            )
-            amax = tl.maximum(amax, tl.max(tl.abs(x.to(tl.float32)), axis=0))
+        amax = tl.max(tl.abs(x), axis=0)
     sc = tl.maximum(tl.math.div_rn(amax, 127.0), 5.960464477539063e-08)
     sc = sc.to(tl.float16, fp_downcast_rounding="rtne").to(tl.float32)
     tl.store(s_ptr + m, sc)
-    offs_g = tl.arange(0, BLOCK // _GROUP)
-    for k0 in range(0, K, BLOCK):
-        mask = k0 + offs < K
-        x = tl.load(x_ptr + m * stride_xm + k0 + offs, mask=mask, other=0.0)
-        v = tl.math.div_rn(x.to(tl.float32), sc)
-        # clamp, then round half to even with the 1.5 * 2^23 trick
-        v = tl.minimum(tl.maximum(v, -127.0), 127.0)
-        q = ((v + 12582912.0) - 12582912.0).to(tl.int8)
-        tl.store(q_ptr + m * stride_qm + k0 + offs, q, mask=mask)
-        asum = tl.sum(tl.reshape(q.to(tl.int32), (BLOCK // _GROUP, _GROUP)), 1)
-        g = k0 // _GROUP + offs_g
-        tl.store(asum_ptr + m * stride_asum_m + g, asum, mask=g < K // _GROUP)
+    v = tl.math.div_rn(x, sc)
+    # clamp, then round half to even with the 1.5 * 2^23 trick
+    v = tl.minimum(tl.maximum(v, -127.0), 127.0)
+    q = ((v + 12582912.0) - 12582912.0).to(tl.int8)
+    tl.store(q_ptr + m * stride_qm + offs, q, mask=mask)
+    asum = tl.sum(tl.reshape(q.to(tl.int32), (BLOCK // _GROUP, _GROUP)), 1)
+    g = tl.arange(0, BLOCK // _GROUP)
+    tl.store(asum_ptr + m * stride_asum_m + g, asum, mask=g < K // _GROUP)
 
 
 def repack(
@@ -246,7 +240,7 @@ def repack(
 def _tile_config(m: int, n: int, int8: bool) -> tuple[int, int, int, int]:
     """BM, BN, num_warps, num_stages."""
     if m <= 32:
-        return 16, 64 if n >= 8192 else 32, 4, 3 if int8 else 4
+        return (16, 128, 4, 3) if n >= 8192 else (16, 32, 4, 3 if int8 else 4)
     if m <= 64 and n < 8192:
         return 32, 64, 4, 3
     return (64, 128, 4, 2) if int8 else (64, 128, 8, 3)
@@ -294,6 +288,7 @@ def act_quant(
     s = torch.empty((m,), dtype=torch.float32, device=x.device)
     asum = torch.empty((m, k // GROUP_SIZE), dtype=torch.int32, device=x.device)
     if m:
+        block = triton.next_power_of_2(k)
         _act_quant_kernel[(m,)](
             x,
             q,
@@ -305,8 +300,8 @@ def act_quant(
             q.stride(0),
             asum.stride(0),
             HAS_AMAX=amax is not None,
-            BLOCK=min(triton.next_power_of_2(k), 2048),
-            num_warps=8,
+            BLOCK=block,
+            num_warps=min(max(block // 512, 4), 32),
         )
     return q, s, asum
 
